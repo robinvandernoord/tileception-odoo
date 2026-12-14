@@ -24,7 +24,10 @@ tileception-odoo = "tileception_odoo.cli:main"
 source-include = ["CHANGELOG.md"]
 
 [project.optional-dependencies]
-dev = ["ruff>=0.11", "vommit>=0.10,<1"]
+dev = ["ruff>=0.11", "vommit>=0.10,<1", "pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.vommit]
 version_source = "pyproject.toml"

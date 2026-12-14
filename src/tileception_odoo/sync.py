@@ -13,7 +13,7 @@ from html.parser import HTMLParser
 
 from .config import Config, Paths, private_directory
 from .embeddings import IDENTITY, Embedder
-from .odoo import MODELS, OdooClient, relation_name
+from .odoo import MODELS, OdooClient, relation_id, relation_name
 from .progress import Progress
 from .store import Store
 
@@ -176,6 +176,7 @@ def synchronize(paths: Paths, config: Config):
                             "description": plain_text(row.get("description")),
                             "url": f"{config.web_url}/web#id={row['id']}&model={model}&view_type=form",
                             "write_date": row["write_date"] or "",
+                            "parent_id": relation_id(row.get("parent_id")),
                         }
                         created, cached = store.put(
                             record,

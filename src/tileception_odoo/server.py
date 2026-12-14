@@ -13,10 +13,11 @@ from datetime import datetime
 from . import __version__
 from .config import Config, Paths
 from .embeddings import Embedder
+from .odoo import MODELS, OdooClient, relation_name
 from .progress import read_progress
 from .setup import configuration_state, setup_from_prompt, setup_prompt
 from .store import Store, launcher_row
-from .sync import scope
+from .sync import plain_text, scope
 
 
 def tool(value: dict) -> dict:
@@ -137,6 +138,57 @@ class Server:
             "actions": [{"title": "Set up", "type": "prompt", "prompt": prompt}],
         }
 
+    def record_get(self, arguments: dict) -> dict:
+        """Full cached context of one task or project, optionally with live chatter messages."""
+        model = arguments.get("model", "project.task")
+        record_id = arguments.get("id")
+        if model not in MODELS:
+            raise ValueError(f"model must be one of {', '.join(MODELS)}")
+        if not isinstance(record_id, int) or isinstance(record_id, bool):
+            raise ValueError("id must be an integer")
+        configured, detail = configuration_state(self.paths)
+        if not configured:
+            raise ValueError(detail)
+        store = self.cache()
+        if not store:
+            raise ValueError("No synchronized cache yet; run sync_now first")
+        try:
+            record = store.record(model, record_id)
+            if not record:
+                raise ValueError(
+                    f"{model} {record_id} is not in the local cache; run sync_now or check the id"
+                )
+            parent_id = record.get("parent_id")
+            parent = store.record("project.task", parent_id) if parent_id else None
+            subtasks = store.subtasks(record_id) if model == "project.task" else []
+        finally:
+            store.close()
+        result = {
+            "model": model,
+            "id": record_id,
+            "title": record["title"],
+            "project": record["project"],
+            "stage": record["stage"],
+            "tags": record["tags"],
+            "url": record["url"],
+            "write_date": record["write_date"],
+            "description": record["description"],
+            "parent": {"id": parent_id, "title": parent["title"] if parent else None} if parent_id else None,
+            "subtasks": subtasks,
+        }
+        if arguments.get("include_messages"):
+            messages = OdooClient(Config.load(self.paths)).messages(model, record_id)
+            result["messages"] = [
+                {
+                    "date": message.get("date"),
+                    "author": relation_name(message.get("author_id")),
+                    "type": message.get("message_type"),
+                    "body": plain_text(message.get("body")),
+                }
+                for message in messages
+            ]
+        return tool(result)
+
     def search(self, arguments: dict) -> tuple[dict, tuple | None]:
         self.cancel()
         query = arguments.get("query", "")
@@ -248,6 +300,25 @@ class Server:
                                 "required": ["prefix", "query"],
                             },
                         ),
+                        (
+                            "record_get",
+                            "Full context of one cached task or project: whole description, parent task "
+                            "and subtasks. With include_messages, also reads its chatter comments and "
+                            "emails live from Odoo (newest first, at most 50; never cached).",
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "model": {
+                                        "type": "string",
+                                        "enum": list(MODELS),
+                                        "default": "project.task",
+                                    },
+                                    "id": {"type": "integer"},
+                                    "include_messages": {"type": "boolean", "default": False},
+                                },
+                                "required": ["id"],
+                            },
+                        ),
                         ("sync_now", "Start local background Odoo synchronization", {"type": "object"}),
                         (
                             "setup",
@@ -281,6 +352,8 @@ class Server:
             return self.search(params.get("arguments", {}))
         if name == "status":
             return tool(self.status()), None
+        if name == "record_get":
+            return self.record_get(params.get("arguments", {})), None
         if name == "setup":
             arguments = params.get("arguments", {})
             if not isinstance(arguments, dict):

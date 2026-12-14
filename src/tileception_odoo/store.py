@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS records (
     project TEXT NOT NULL, stage TEXT NOT NULL, tags TEXT NOT NULL,
     description TEXT NOT NULL, url TEXT NOT NULL, content_hash TEXT NOT NULL,
     write_date TEXT NOT NULL, embedding_complete INTEGER NOT NULL DEFAULT 1,
+    parent_id INTEGER,
     PRIMARY KEY(model,id)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
@@ -65,6 +66,12 @@ class Store:
                     "ALTER TABLE records ADD COLUMN embedding_complete INTEGER NOT NULL DEFAULT 1"
                 )
                 self.db.commit()
+            if "parent_id" not in columns:
+                # Dropping the checkpoint makes the next sync list every record once, filling in
+                # parents. Unchanged descriptions keep their embeddings, so nothing is re-embedded.
+                self.db.execute("ALTER TABLE records ADD COLUMN parent_id INTEGER")
+                self.db.execute("DELETE FROM meta WHERE key='checkpoint'")
+                self.db.commit()
             filename.chmod(0o600)
         else:
             self.db = sqlite3.connect(f"{filename.as_uri()}?mode=ro", uri=True, timeout=0.2)
@@ -106,16 +113,18 @@ class Store:
             self.db.execute(
                 """
                 INSERT INTO records (
-                    model,id,title,project,stage,tags,description,url,content_hash,write_date,embedding_complete
+                    model,id,title,project,stage,tags,description,url,content_hash,write_date,
+                    embedding_complete,parent_id
                 ) VALUES (
-                    :model,:id,:title,:project,:stage,:tags,:description,:url,:hash,:write_date,:complete
+                    :model,:id,:title,:project,:stage,:tags,:description,:url,:hash,:write_date,
+                    :complete,:parent_id
                 )
                 ON CONFLICT(model,id) DO UPDATE SET title=excluded.title, project=excluded.project,
                 stage=excluded.stage, tags=excluded.tags, description=excluded.description,
                 url=excluded.url, content_hash=excluded.content_hash, write_date=excluded.write_date,
-                embedding_complete=excluded.embedding_complete
+                embedding_complete=excluded.embedding_complete, parent_id=excluded.parent_id
                 """,
-                {**record, "hash": digest, "complete": int(complete)},
+                {"parent_id": None, **record, "hash": digest, "complete": int(complete)},
             )
             if not unchanged:
                 self.db.execute("DELETE FROM chunks WHERE model=? AND record_id=?", key)
@@ -155,6 +164,23 @@ class Store:
             with self.transaction():
                 self.db.execute("UPDATE records SET embedding_complete=1 WHERE model=? AND id=?", key)
         return created, len(existing)
+
+    def record(self, model: str, record_id: int) -> dict | None:
+        row = self.db.execute("SELECT * FROM records WHERE model=? AND id=?", (model, record_id)).fetchone()
+        return dict(row) if row else None
+
+    def subtasks(self, task_id: int) -> list[dict]:
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(records)")}
+        if "parent_id" not in columns:
+            # A cache from before parent tracking; the next sync adds the column.
+            return []
+        return [
+            dict(row)
+            for row in self.db.execute(
+                "SELECT id,title,stage FROM records WHERE model='project.task' AND parent_id=? ORDER BY id",
+                (task_id,),
+            )
+        ]
 
     def remove(self, model: str, record_id: int):
         self.db.execute("DELETE FROM records WHERE model=? AND id=?", (model, record_id))

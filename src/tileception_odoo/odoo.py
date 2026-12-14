@@ -11,6 +11,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .config import NO_PROJECT, Config
 
 MODELS = ("project.project", "project.task")
+# Read-only models besides MODELS: tag names for the index, chatter messages for `record_get`.
+READ_MODELS = (*MODELS, "project.tags", "mail.message")
+# Chatter entries people wrote; tracking and system notifications are left out.
+MESSAGE_TYPES = ["comment", "email"]
 
 
 class CanonicalRedirect(HTTPRedirectHandler):
@@ -49,8 +53,8 @@ class OdooClient:
         self.opener = build_opener(CanonicalRedirect())
 
     def call(self, model: str, method: str, body: dict[str, Any]) -> Any:
-        if model not in (*MODELS, "project.tags") or method not in {"fields_get", "read", "search_read"}:
-            raise ValueError("Only read-only project/task/tag operations are allowed")
+        if model not in READ_MODELS or method not in {"fields_get", "read", "search_read"}:
+            raise ValueError("Only read-only project/task/tag/message operations are allowed")
         headers = {"Content-Type": "application/json", "Authorization": f"bearer {self.key}"}
         if self.config.database:
             headers["X-Odoo-Database"] = self.config.database
@@ -134,7 +138,7 @@ class OdooClient:
         fields = ["id", "name", "write_date"]
         optional = ["description", "active", "stage_id", "tag_ids"]
         if model == "project.task":
-            optional.append("project_id")
+            optional += ["project_id", "parent_id"]
         fields += [name for name in optional if name in metadata]
         if not all(name in metadata for name in fields[:3]):
             raise ValueError(f"{model} must expose id, name and write_date")
@@ -185,6 +189,30 @@ class OdooClient:
             names.update({row["id"]: row["name"] for row in result})
         return names
 
+    def messages(self, model: str, record_id: int, limit: int = 50) -> list[dict]:
+        """Chatter comments and emails on one record, newest first. Never cached."""
+        result = self.call(
+            "mail.message",
+            "search_read",
+            {
+                "domain": [
+                    ["model", "=", model],
+                    ["res_id", "=", record_id],
+                    ["message_type", "in", MESSAGE_TYPES],
+                ],
+                "fields": ["date", "author_id", "body", "message_type"],
+                "order": "date desc, id desc",
+                "limit": limit,
+            },
+        )
+        if not isinstance(result, list) or not all(isinstance(row, dict) for row in result):
+            raise ValueError("Invalid message list from Odoo")
+        return result
+
 
 def relation_name(value: Any) -> str:
     return str(value[1]) if isinstance(value, list) and len(value) == 2 else ""
+
+
+def relation_id(value: Any) -> int | None:
+    return value[0] if isinstance(value, list) and len(value) == 2 and isinstance(value[0], int) else None

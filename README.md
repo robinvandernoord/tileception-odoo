@@ -5,7 +5,8 @@ or `odoo ` for sync status and **Sync Odoo now**. Enter opens a record in Odoo.
 
 Requires Linux, Python 3.14+, systemd user services and Odoo 19+ with JSON-2.
 The API key needs read access to `project.task`, `project.project` and
-`project.tags`. The plugin never writes to Odoo.
+`project.tags`, plus `mail.message` for task comments in `record_get`. The
+plugin never writes to Odoo.
 
 ## Install
 
@@ -95,8 +96,22 @@ Search combines exact IDs/URLs, partial and fuzzy text matching, and
 semantic results append without moving the selected row. Older Tileception
 builds without progressive plugin results provide text search only.
 
-Text and embeddings stay local. Only sync contacts Odoo; model downloads happen
-during setup. Private directories use mode 0700 and files use 0600.
+Text and embeddings stay local. Only sync and `record_get` with comments
+contact Odoo; model downloads happen during setup. Private directories use mode
+0700 and files use 0600.
+
+## Full record context
+
+Search results show at most about 230 characters of a description. The MCP
+tool `record_get` (`id`, optional `model` and `include_messages`) returns one
+cached task or project in full: the whole description, its parent task and its
+subtasks. With `include_messages`, it also reads the record's chatter comments
+and emails live from Odoo, newest first and at most 50. Those messages are
+never written to the cache.
+
+Caches from before parent tracking gain a `parent_id` column on the next sync,
+which then lists every record once to fill it in; unchanged descriptions keep
+their embeddings.
 
 ## Sync and progress
 
@@ -149,8 +164,9 @@ Configuration, the API key, cache and model files stay unless you run
 ```sh
 uv venv --python 3.14 venv
 uv pip install --python venv/bin/python -e '.[dev]'
-venv/bin/ruff check src
-venv/bin/ruff format --check src
+venv/bin/ruff check src tests
+venv/bin/ruff format --check src tests
+venv/bin/pytest
 uv build
 ```
 
