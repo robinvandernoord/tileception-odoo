@@ -137,7 +137,7 @@ def test_chats_and_records_share_one_list_newest_first(paths: Paths) -> None:
     block = popover(fetch(FakeOdoo(), NOW), config(paths), (True, ""))
 
     chat, task, other = block["views"][0]["items"]
-    assert [card["icon"] for card in (chat, task, other)] == ["glyph:chat", "glyph:at", "glyph:globe"]
+    assert [card["icon"] for card in (chat, task, other)] == ["glyph:message", "glyph:at", "glyph:globe"]
     assert chat["id"] == "chat/210"
     assert task["id"] == "record/project.task/11227"
     assert task["detail"].startswith("2 new · Rien Everts: @Robin van der Noord test123")

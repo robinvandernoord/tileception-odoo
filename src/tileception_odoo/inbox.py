@@ -253,7 +253,7 @@ def chat_card(chat: Chat, config: Config) -> dict:
         f"{count}{author}{chat.preview} · {when(chat.date)}",
         url,
         tool_action("inbox_mark_chat_read", {"member_id": chat.member_id, "message_id": chat.last_id}),
-        icon="glyph:chat",
+        icon="glyph:message",
         important=True,
     )
 
