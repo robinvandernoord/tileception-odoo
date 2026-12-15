@@ -17,7 +17,7 @@ MODELS = ("project.project", "project.task")
 # Read-only models besides MODELS: tag names for the index, chatter messages for `record_get` and the
 # inbox, and your own chat memberships for unread chats.
 READ_MODELS = (*MODELS, "project.tags", "mail.message", "discuss.channel", "discuss.channel.member")
-# The only writes: they change your own read state and nothing else, and only with inbox_mark_read.
+# The only writes: they change your own read state and nothing else.
 WRITES = {
     ("mail.message", "set_message_done"),
     ("mail.message", "mark_all_as_read"),

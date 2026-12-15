@@ -1,8 +1,8 @@
-"""Unread Odoo notifications and chats, checked every minute and shown in the panel and the bar.
+"""Unread Odoo notifications and chats, checked every minute and shown as a chip in the bar.
 
 Odoo's own badge counts inbox messages (needaction on records) plus one for every chat or channel with
-unread messages that you have not muted. The bar chip counts only what is aimed at you: mentions and
-unread chats. The panel lists everything unread, one card per record or chat.
+unread messages that you have not muted. The chip's badge counts only what is aimed at you: mentions and
+unread chats. Clicking the chip opens a popover listing everything unread, one card per record or chat.
 """
 
 from __future__ import annotations
@@ -13,17 +13,16 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
-from .config import Config, Paths, replace_assignment, write_private
+from .config import Config, Paths
 from .odoo import OdooClient, relation_id, relation_name
 from .setup import configuration_state
 
-PANEL = "tileception://panel"
 BAR = "tileception://bar"
-RESOURCES = {PANEL: "Odoo inbox", BAR: "Odoo inbox count"}
+RESOURCES = {BAR: "Odoo inbox"}
 # Inbox messages fetched per check; more than this shows as a count in the footer.
 MESSAGE_LIMIT = 200
-# Cards in the panel, chats first; the footer says how many more there are.
-CARD_LIMIT = 12
+# Cards in the popover, chats first; the footer says how many more there are.
+CARD_LIMIT = 8
 PREVIEW_LENGTH = 120
 # Marking as read answers inside Tileception's three-second tool deadline.
 WRITE_TIMEOUT = 2.5
@@ -254,7 +253,6 @@ def chat_card(chat: Chat, config: Config) -> dict:
         f"{count}{author}{chat.preview} · {when(chat.date)}",
         url,
         tool_action("inbox_mark_chat_read", {"member_id": chat.member_id, "message_id": chat.last_id}),
-        config,
         important=True,
     )
 
@@ -270,18 +268,16 @@ def record_card(record: Record, config: Config) -> dict:
         f"{count}{author}{newest.preview} · {when(newest.date)}",
         url,
         tool_action("inbox_mark_read", {"ids": [message.id for message in record.messages]}),
-        config,
         important=any(message.mention for message in record.messages),
     )
 
 
-def card(key: str, title: str, detail: str, url: str, read: dict, config: Config, important: bool) -> dict:
+def card(key: str, title: str, detail: str, url: str, read: dict, important: bool) -> dict:
     open_action = {"type": "open", "target": url}
-    buttons = [{"title": "Open", "enabled": True, "action": open_action}]
-    if config.inbox_mark_read:
-        buttons.append(
-            {"title": "Read", "icon": "glyph:check", "primary": True, "enabled": True, "action": read}
-        )
+    buttons = [
+        {"title": "Open", "enabled": True, "action": open_action},
+        {"title": "Read", "icon": "glyph:check", "primary": True, "enabled": True, "action": read},
+    ]
     return {
         "type": "card",
         "id": key,
@@ -295,7 +291,8 @@ def card(key: str, title: str, detail: str, url: str, read: dict, config: Config
     }
 
 
-def panel(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) -> dict:
+def popover(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) -> dict:
+    """The chip's popover: a block in Tileception's panel format."""
     block = {"title": "Odoo", "icon": "glyph:bell", "summary": "", "active": snapshot.important}
     ready, detail = configured
     if not ready:
@@ -326,22 +323,49 @@ def panel(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) -> d
         parts.append(f"Checked {snapshot.updated.astimezone().strftime('%H:%M')}")
     if hidden:
         parts.append(f"{hidden} more in Odoo")
+    # Tileception draws footer buttons 72 pixels wide, so their titles stay at about ten characters.
     actions = [{"title": "Refresh", "enabled": True, "action": tool_action("inbox_refresh")}]
-    if total and config.inbox_mark_read:
-        actions.append({"title": "Mark all read", "enabled": True, "action": tool_action("inbox_mark_all")})
-    elif total:
-        actions.append(
-            {"title": "Allow marking read", "enabled": True, "action": tool_action("inbox_allow_mark_read")}
-        )
+    if total:
+        actions.append({"title": "Read all", "enabled": True, "action": tool_action("inbox_mark_all")})
     block["footer"] = {"text": " · ".join(parts), "good": not snapshot.error, "actions": actions}
     return block
 
 
-def bar(snapshot: Snapshot) -> dict:
-    """One chip with what is aimed at you; without an action, it opens the panel at this block."""
-    if not snapshot.important:
+def plural(count: int, word: str) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
+def bar(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) -> dict:
+    """The chip: a bell whose badge counts what is aimed at you, opening the list of everything unread.
+
+    It shows while anything is unread, or when setup or a failed first check needs saying; otherwise
+    the bar stays quiet.
+    """
+    ready, detail = configured
+    total = len(snapshot.chats) + len(snapshot.messages)
+    if not ready:
+        tint, text = "muted", detail
+    elif not snapshot.loaded and snapshot.error:
+        tint, text = "danger", f"Could not check Odoo: {snapshot.error}"
+    elif not total:
         return {"chips": []}
-    return {"chips": [{"label": str(snapshot.important), "icon": "glyph:bell", "tint": "accent"}]}
+    else:
+        mentions = sum(message.mention for message in snapshot.messages)
+        tint = "accent" if snapshot.important else "muted"
+        text = (
+            f"{plural(mentions, 'mention')}, {plural(len(snapshot.chats), 'unread chat')}; "
+            f"{total}{'+' if snapshot.truncated else ''} unread in all"
+        )
+    chip = {
+        "label": "Odoo",
+        "icon": "glyph:bell",
+        "icon_only": True,
+        "tint": tint,
+        "badge": snapshot.important,
+        "tooltip": {"title": "Odoo", "text": text},
+        "popover": popover(snapshot, config, configured),
+    }
+    return {"chips": [chip]}
 
 
 def ids_argument(value) -> list[int]:
@@ -390,13 +414,13 @@ class Watcher:
     def read(self, uri: str) -> dict:
         with self.lock:
             snapshot = self.snapshot
-        if uri == BAR:
-            return bar(snapshot)
         try:
             config = self.config()
         except ValueError as error:
-            return {"title": "Odoo", "icon": "glyph:bell", "notice": {"text": str(error)}}
-        return panel(snapshot, config, configuration_state(self.paths))
+            notice = {"title": "Odoo", "icon": "glyph:bell", "notice": {"text": str(error)}}
+            chip = {"label": "Odoo", "icon": "glyph:bell", "icon_only": True, "tint": "danger"}
+            return {"chips": [{**chip, "tooltip": {"title": "Odoo", "text": str(error)}, "popover": notice}]}
+        return bar(snapshot, config, configuration_state(self.paths))
 
     def publish(self):
         """Tells Tileception about each resource that now reads differently."""
@@ -433,10 +457,7 @@ class Watcher:
             self.closed = True
 
     def writer(self) -> OdooClient:
-        config = self.config()
-        if not config.inbox_mark_read:
-            raise ValueError("Marking as read is off; set inbox_mark_read = true in config.toml")
-        return OdooClient(config, timeout=WRITE_TIMEOUT)
+        return OdooClient(self.config(), timeout=WRITE_TIMEOUT)
 
     def forget(self, messages: set[int] = frozenset(), chats: set[int] = frozenset(), everything=False):
         """Shows what was just marked as read as gone, before the next check confirms it."""
@@ -493,10 +514,3 @@ class Watcher:
 
         threading.Thread(target=work, name="odoo-mark-all", daemon=True).start()
         return "Marking everything as read in Odoo"
-
-    def allow_mark_read(self) -> str:
-        filename = self.paths.config / "config.toml"
-        text = filename.read_text() if filename.exists() else ""
-        write_private(filename, replace_assignment(text, "inbox_mark_read", ["inbox_mark_read = true"]))
-        self.publish()
-        return "Odoo messages can now be marked as read from the panel"

@@ -9,7 +9,7 @@ import pytest
 
 from tileception_odoo import inbox
 from tileception_odoo.config import Config, Paths
-from tileception_odoo.inbox import BAR, PANEL, Chat, Message, Snapshot, Watcher, bar, fetch, panel
+from tileception_odoo.inbox import BAR, Chat, Message, Snapshot, Watcher, bar, fetch, popover
 from tileception_odoo.odoo import OdooClient
 from tileception_odoo.server import Server
 
@@ -105,15 +105,36 @@ def test_inbox_messages_in_chats_are_counted_once_per_chat() -> None:
     assert ["model", "!=", "discuss.channel"] in inbox_query["domain"]
 
 
-def test_the_chip_shows_only_what_is_aimed_at_you() -> None:
+def test_the_chip_badge_counts_only_what_is_aimed_at_you(paths: Paths) -> None:
     snapshot = fetch(FakeOdoo(), NOW)
 
-    assert bar(snapshot) == {"chips": [{"label": "2", "icon": "glyph:bell", "tint": "accent"}]}
-    assert bar(replace(snapshot, chats=(), messages=snapshot.messages[1:])) == {"chips": []}
+    (chip,) = bar(snapshot, config(paths), (True, ""))["chips"]
+    assert (chip["icon_only"], chip["badge"], chip["tint"]) == (True, 2, "accent")
+    assert chip["tooltip"]["text"] == "1 mention, 1 unread chat; 4 unread in all"
+    assert chip["popover"]["summary"] == "4 unread"
 
 
-def test_the_panel_groups_messages_per_record(paths: Paths) -> None:
-    block = panel(fetch(FakeOdoo(), NOW), config(paths), (True, ""))
+def test_the_chip_is_quiet_without_mentions_and_gone_without_anything(paths: Paths) -> None:
+    snapshot = fetch(FakeOdoo(), NOW)
+
+    (notices,) = bar(replace(snapshot, chats=(), messages=snapshot.messages[1:]), config(paths), (True, ""))[
+        "chips"
+    ]
+    assert (notices["badge"], notices["tint"]) == (0, "muted")
+    assert bar(Snapshot(updated=NOW, loaded=True), config(paths), (True, "")) == {"chips": []}
+    assert bar(Snapshot(), config(paths), (True, "")) == {"chips": []}
+
+
+def test_the_chip_says_when_setup_or_the_first_check_fails(paths: Paths) -> None:
+    (setup,) = bar(Snapshot(), config(paths), (False, "Enter your Odoo URL and API key"))["chips"]
+    assert setup["tooltip"]["text"] == "Enter your Odoo URL and API key"
+    assert "notice" in setup["popover"]
+    (failed,) = bar(Snapshot(error="HTTP 500"), config(paths), (True, ""))["chips"]
+    assert failed["tint"] == "danger"
+
+
+def test_the_popover_groups_messages_per_record(paths: Paths) -> None:
+    block = popover(fetch(FakeOdoo(), NOW), config(paths), (True, ""))
 
     chats, records = block["views"][0]["items"]
     assert (chats["title"], chats["detail"]) == ("Chats", "1")
@@ -126,28 +147,23 @@ def test_the_panel_groups_messages_per_record(paths: Paths) -> None:
     assert block["active"] == 2
 
 
-def test_read_buttons_appear_only_once_marking_is_allowed(paths: Paths) -> None:
-    snapshot = fetch(FakeOdoo(), NOW)
+def test_cards_and_footer_mark_as_read(paths: Paths) -> None:
+    block = popover(fetch(FakeOdoo(), NOW), config(paths), (True, ""))
 
-    off = panel(snapshot, config(paths), (True, ""))
-    on = panel(snapshot, config(paths, inbox_mark_read=True), (True, ""))
-
-    task_off = off["views"][0]["items"][1]["items"][0]
-    task_on = on["views"][0]["items"][1]["items"][0]
-    assert [b["title"] for b in task_off["buttons"]] == ["Open"]
-    assert task_on["buttons"][1]["action"] == {
+    task = block["views"][0]["items"][1]["items"][0]
+    assert [b["title"] for b in task["buttons"]] == ["Open", "Read"]
+    assert task["buttons"][1]["action"] == {
         "type": "tool",
         "name": "inbox_mark_read",
         "arguments": {"ids": [194956, 194955]},
     }
-    assert [a["title"] for a in off["footer"]["actions"]] == ["Refresh", "Allow marking read"]
-    assert [a["title"] for a in on["footer"]["actions"]] == ["Refresh", "Mark all read"]
+    assert [a["title"] for a in block["footer"]["actions"]] == ["Refresh", "Read all"]
 
 
-def test_the_panel_explains_setup_and_empty_states(paths: Paths) -> None:
-    assert "notice" in panel(Snapshot(), config(paths), (False, "Enter your Odoo URL and API key"))
-    assert panel(Snapshot(), config(paths), (True, ""))["notice"]["text"] == "Checking Odoo…"
-    empty = panel(Snapshot(updated=NOW, loaded=True), config(paths), (True, ""))
+def test_the_popover_explains_setup_and_empty_states(paths: Paths) -> None:
+    assert "notice" in popover(Snapshot(), config(paths), (False, "Enter your Odoo URL and API key"))
+    assert popover(Snapshot(), config(paths), (True, ""))["notice"]["text"] == "Checking Odoo…"
+    empty = popover(Snapshot(updated=NOW, loaded=True), config(paths), (True, ""))
     assert empty["notice"]["text"] == "Nothing unread in Odoo"
     assert empty["summary"] == "nothing unread"
 
@@ -157,25 +173,10 @@ def test_cards_are_capped_and_the_rest_counted(paths: Paths) -> None:
         Message(i, "Rien", "hi", "2026-12-15 12:00:00", "project.task", i, f"Task {i}", False)
         for i in range(1, 21)
     )
-    block = panel(Snapshot(messages=messages, updated=NOW, loaded=True), config(paths), (True, ""))
+    block = popover(Snapshot(messages=messages, updated=NOW, loaded=True), config(paths), (True, ""))
 
     assert len(block["views"][0]["items"][0]["items"]) == inbox.CARD_LIMIT
-    assert "8 more in Odoo" in block["footer"]["text"]
-
-
-def test_marking_is_refused_until_allowed(paths: Paths) -> None:
-    watcher = Watcher(paths, lambda uri: None)
-
-    with pytest.raises(ValueError, match="inbox_mark_read"):
-        watcher.mark_read({"ids": [194956]})
-
-
-def test_allowing_marks_keeps_the_rest_of_the_configuration(paths: Paths) -> None:
-    Watcher(paths, lambda uri: None).allow_mark_read()
-
-    loaded = Config.load(paths, use_environment=False)
-    assert loaded.inbox_mark_read is True
-    assert loaded.web_url == "https://odoo.example"
+    assert "12 more in Odoo" in block["footer"]["text"]
 
 
 def test_marking_read_calls_odoo_and_hides_the_messages(paths: Paths, monkeypatch) -> None:
@@ -183,7 +184,6 @@ def test_marking_read_calls_odoo_and_hides_the_messages(paths: Paths, monkeypatc
     monkeypatch.setattr(
         OdooClient, "send", lambda self, model, method, body: sent.append((model, method, body))
     )
-    (paths.config / "config.toml").write_text('web_url = "https://odoo.example"\ninbox_mark_read = true\n')
     updated = []
     watcher = Watcher(paths, updated.append)
     watcher.snapshot = fetch(FakeOdoo(), NOW)
@@ -201,12 +201,11 @@ def test_marking_read_calls_odoo_and_hides_the_messages(paths: Paths, monkeypatc
     ]
     assert [m.id for m in watcher.snapshot.messages] == [194900]
     assert watcher.snapshot.chats == ()
-    assert BAR in updated and PANEL in updated
+    assert BAR in updated
 
 
 @pytest.mark.parametrize("arguments", [{"ids": []}, {"ids": ["1"]}, {"ids": [True]}, {}])
 def test_mark_read_rejects_invalid_ids(paths: Paths, arguments: dict) -> None:
-    (paths.config / "config.toml").write_text('web_url = "https://odoo.example"\ninbox_mark_read = true\n')
 
     with pytest.raises(ValueError, match="ids"):
         Watcher(paths, lambda uri: None).mark_read(arguments)
@@ -236,7 +235,7 @@ def test_the_server_offers_the_inbox_resources(paths: Paths) -> None:
     read, _ = server.dispatch({"method": "resources/read", "params": {"uri": BAR}})
 
     assert initialized["capabilities"]["resources"] == {"subscribe": True}
-    assert [r["uri"] for r in listed["resources"]] == [PANEL, BAR]
+    assert [r["uri"] for r in listed["resources"]] == [BAR]
     assert read["contents"][0]["text"] == '{"chips": []}'
 
 

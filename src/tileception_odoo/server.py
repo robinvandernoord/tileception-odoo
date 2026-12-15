@@ -49,7 +49,7 @@ class Server:
         try:
             return Config.load(self.paths).inbox
         except ValueError:
-            # A broken configuration still shows in the panel, which says what is wrong.
+            # A broken configuration still shows in the bar, whose popover says what is wrong.
             return True
 
     def resource(self, method: str, params: dict) -> dict:
@@ -233,8 +233,6 @@ class Server:
             return self.inbox.mark_chat_read(arguments)
         if name == "inbox_mark_all":
             return self.inbox.mark_all()
-        if name == "inbox_allow_mark_read":
-            return self.inbox.allow_mark_read()
         raise ValueError("Unknown tool")
 
     def search(self, arguments: dict) -> tuple[dict, tuple | None]:
@@ -388,7 +386,7 @@ class Server:
                         ("inbox_refresh", "Check Odoo for unread messages and chats now", {"type": "object"}),
                         (
                             "inbox_mark_read",
-                            "Mark your Odoo inbox messages as read (needs inbox_mark_read = true)",
+                            "Mark your Odoo inbox messages as read",
                             {
                                 "type": "object",
                                 "properties": {"ids": {"type": "array", "items": {"type": "integer"}}},
@@ -397,7 +395,7 @@ class Server:
                         ),
                         (
                             "inbox_mark_chat_read",
-                            "Mark an Odoo chat as read up to a message (needs inbox_mark_read = true)",
+                            "Mark an Odoo chat as read up to a message",
                             {
                                 "type": "object",
                                 "properties": {
@@ -410,11 +408,6 @@ class Server:
                         (
                             "inbox_mark_all",
                             "Mark the whole Odoo inbox and every unread chat as read",
-                            {"type": "object"},
-                        ),
-                        (
-                            "inbox_allow_mark_read",
-                            "Let the panel mark Odoo messages as read (sets inbox_mark_read = true)",
                             {"type": "object"},
                         ),
                     ]

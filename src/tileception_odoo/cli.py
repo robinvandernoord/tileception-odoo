@@ -79,11 +79,9 @@ debounce_ms = 180
 # Odoo project IDs; 0 means tasks without a project. Edit with: tileception-odoo projects
 # include_projects = []  # empty: all projects
 # exclude_projects = []  # always wins over include_projects
-# Unread Odoo messages and chats in the panel and bar, checked every inbox_interval seconds.
+# Unread Odoo messages and chats behind a bell in the bar, checked every inbox_interval seconds.
 # inbox = true
 # inbox_interval = 60
-# Lets the panel mark them as read in Odoo; until then the plugin never writes to Odoo.
-# inbox_mark_read = false
 """
 
 
@@ -163,7 +161,7 @@ def install(paths: Paths, enable_timer: bool, non_interactive: bool = False):
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(
         f'command = {json.dumps(command)}\nargs = ["serve"]\n[launcher]\nprefixes = ["odoo"]\n'
-        # The inbox's chip in the bar; its panel block needs no table.
+        # The inbox's bell in the bar, which opens its popover.
         "[bar]\n"
     )
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
@@ -236,7 +234,7 @@ def configure(paths: Paths):
         derived = default_json2_url(web)
         endpoint = prompt_url("JSON-2 URL", derived, default=endpoint or derived)
         database = input(f"Odoo database (optional) [{database}]: ").strip() or database
-        label = "Odoo read-only API key" + (" (Enter keeps the current one)" if keep_key else "") + ": "
+        label = "Odoo API key" + (" (Enter keeps the current one)" if keep_key else "") + ": "
         key = getpass.getpass(label, echo_char="*").strip() or None
         if key is None and not keep_key:
             print("API key must not be empty", file=sys.stderr)
