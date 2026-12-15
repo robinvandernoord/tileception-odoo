@@ -133,13 +133,12 @@ def test_the_chip_says_when_setup_or_the_first_check_fails(paths: Paths) -> None
     assert failed["tint"] == "danger"
 
 
-def test_the_popover_groups_messages_per_record(paths: Paths) -> None:
+def test_chats_and_records_share_one_list_newest_first(paths: Paths) -> None:
     block = popover(fetch(FakeOdoo(), NOW), config(paths), (True, ""))
 
-    chats, records = block["views"][0]["items"]
-    assert (chats["title"], chats["detail"]) == ("Chats", "1")
-    assert (records["title"], records["detail"]) == ("Inbox", "3")
-    task, other = records["items"]
+    chat, task, other = block["views"][0]["items"]
+    assert [card["icon"] for card in (chat, task, other)] == ["glyph:chat", "glyph:at", "glyph:globe"]
+    assert chat["id"] == "chat/210"
     assert task["id"] == "record/project.task/11227"
     assert task["detail"].startswith("2 new · Rien Everts: @Robin van der Noord test123")
     assert task["tint"] == "accent" and other["tint"] == "muted"
@@ -150,14 +149,16 @@ def test_the_popover_groups_messages_per_record(paths: Paths) -> None:
 def test_cards_and_footer_mark_as_read(paths: Paths) -> None:
     block = popover(fetch(FakeOdoo(), NOW), config(paths), (True, ""))
 
-    task = block["views"][0]["items"][1]["items"][0]
+    task = block["views"][0]["items"][1]
     assert [b["title"] for b in task["buttons"]] == ["Open", "Read"]
+    assert all(button["hover"] and "primary" not in button for button in task["buttons"])
     assert task["buttons"][1]["action"] == {
         "type": "tool",
         "name": "inbox_mark_read",
         "arguments": {"ids": [194956, 194955]},
     }
-    assert [a["title"] for a in block["footer"]["actions"]] == ["Refresh", "Read all"]
+    assert [a["title"] for a in block["footer"]["actions"]] == ["Read all"]
+    assert block["buttons"][0]["icon"] == "glyph:restart"
 
 
 def test_the_popover_explains_setup_and_empty_states(paths: Paths) -> None:
@@ -175,7 +176,7 @@ def test_cards_are_capped_and_the_rest_counted(paths: Paths) -> None:
     )
     block = popover(Snapshot(messages=messages, updated=NOW, loaded=True), config(paths), (True, ""))
 
-    assert len(block["views"][0]["items"][0]["items"]) == inbox.CARD_LIMIT
+    assert len(block["views"][0]["items"]) == inbox.CARD_LIMIT
     assert "12 more in Odoo" in block["footer"]["text"]
 
 

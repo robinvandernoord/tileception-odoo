@@ -79,7 +79,7 @@ debounce_ms = 180
 # Odoo project IDs; 0 means tasks without a project. Edit with: tileception-odoo projects
 # include_projects = []  # empty: all projects
 # exclude_projects = []  # always wins over include_projects
-# Unread Odoo messages and chats behind a bell in the bar, checked every inbox_interval seconds.
+# Unread Odoo messages and chats behind an @ in the bar, checked every inbox_interval seconds.
 # inbox = true
 # inbox_interval = 60
 """
@@ -161,7 +161,7 @@ def install(paths: Paths, enable_timer: bool, non_interactive: bool = False):
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(
         f'command = {json.dumps(command)}\nargs = ["serve"]\n[launcher]\nprefixes = ["odoo"]\n'
-        # The inbox's bell in the bar, which opens its popover.
+        # The inbox's @ in the bar, which opens its popover.
         "[bar]\n"
     )
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)

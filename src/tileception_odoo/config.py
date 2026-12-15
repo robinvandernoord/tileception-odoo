@@ -84,7 +84,7 @@ class Config:
     debounce_ms: int = 180
     include_projects: frozenset[int] = frozenset()
     exclude_projects: frozenset[int] = frozenset()
-    # Unread Odoo notifications and chats behind a bell in the bar.
+    # Unread Odoo notifications and chats behind an @ in the bar.
     inbox: bool = True
     inbox_interval: int = 60
 

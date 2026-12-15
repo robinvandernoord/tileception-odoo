@@ -253,6 +253,7 @@ def chat_card(chat: Chat, config: Config) -> dict:
         f"{count}{author}{chat.preview} · {when(chat.date)}",
         url,
         tool_action("inbox_mark_chat_read", {"member_id": chat.member_id, "message_id": chat.last_id}),
+        icon="glyph:chat",
         important=True,
     )
 
@@ -262,28 +263,31 @@ def record_card(record: Record, config: Config) -> dict:
     count = f"{len(record.messages)} new · " if len(record.messages) > 1 else ""
     author = f"{newest.author}: " if newest.author else ""
     url = f"{config.web_url}/web#id={record.res_id}&model={record.model}&view_type=form"
+    mentioned = any(message.mention for message in record.messages)
     return card(
         f"record/{record.model}/{record.res_id}",
         record.title,
         f"{count}{author}{newest.preview} · {when(newest.date)}",
         url,
         tool_action("inbox_mark_read", {"ids": [message.id for message in record.messages]}),
-        important=any(message.mention for message in record.messages),
+        icon="glyph:at" if mentioned else "glyph:globe",
+        important=mentioned,
     )
 
 
-def card(key: str, title: str, detail: str, url: str, read: dict, important: bool) -> dict:
+def card(key: str, title: str, detail: str, url: str, read: dict, icon: str, important: bool) -> dict:
     open_action = {"type": "open", "target": url}
+    # Both show only while the pointer is on the card, so the list stays calm.
     buttons = [
-        {"title": "Open", "enabled": True, "action": open_action},
-        {"title": "Read", "icon": "glyph:check", "primary": True, "enabled": True, "action": read},
+        {"title": "Open", "icon": "glyph:external", "hover": True, "enabled": True, "action": open_action},
+        {"title": "Read", "icon": "glyph:check", "hover": True, "enabled": True, "action": read},
     ]
     return {
         "type": "card",
         "id": key,
         "title": shorten(title, 80),
         "detail": detail,
-        "icon": "glyph:bell" if important else "glyph:globe",
+        "icon": icon,
         "tint": "accent" if important else "muted",
         "enabled": True,
         "title_action": open_action,
@@ -293,7 +297,19 @@ def card(key: str, title: str, detail: str, url: str, read: dict, important: boo
 
 def popover(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) -> dict:
     """The chip's popover: a block in Tileception's panel format."""
-    block = {"title": "Odoo", "icon": "glyph:bell", "summary": "", "active": snapshot.important}
+    refresh = {
+        "title": "Check Odoo now",
+        "icon": "glyph:restart",
+        "enabled": True,
+        "action": tool_action("inbox_refresh"),
+    }
+    block = {
+        "title": "Odoo",
+        "icon": "glyph:at",
+        "summary": "",
+        "active": snapshot.important,
+        "buttons": [refresh],
+    }
     ready, detail = configured
     if not ready:
         return {**block, "notice": {"text": f"{detail}: type odoo in the launcher to set it up"}}
@@ -303,19 +319,16 @@ def popover(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) ->
     grouped = records(snapshot.messages)
     total = len(snapshot.chats) + len(snapshot.messages)
     block["summary"] = f"{total}{'+' if snapshot.truncated else ''} unread" if total else "nothing unread"
-    chats = [chat_card(chat, config) for chat in snapshot.chats[:CARD_LIMIT]]
-    inbox = [record_card(record, config) for record in grouped[: max(0, CARD_LIMIT - len(chats))]]
-    items = []
-    if chats:
-        items.append({"type": "group", "title": "Chats", "detail": str(len(snapshot.chats)), "items": chats})
-    if inbox:
-        count = f"{len(snapshot.messages)}{'+' if snapshot.truncated else ''}"
-        items.append({"type": "group", "title": "Inbox", "detail": count, "items": inbox})
+    # Chats and records in one list, the latest first; the icon tells them apart.
+    unread = [(chat.date, chat_card(chat, config)) for chat in snapshot.chats]
+    unread += [(record.messages[0].date, record_card(record, config)) for record in grouped]
+    unread.sort(key=lambda entry: entry[0], reverse=True)
+    items = [card for _, card in unread[:CARD_LIMIT]]
     if items:
         block["views"] = [{"title": "Unread", "items": items}]
     else:
         block["notice"] = {"text": "Nothing unread in Odoo"}
-    hidden = len(snapshot.chats) + len(grouped) - len(chats) - len(inbox)
+    hidden = len(unread) - len(items)
     parts = []
     if snapshot.error:
         parts.append(f"Could not check Odoo: {snapshot.error}")
@@ -323,8 +336,7 @@ def popover(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) ->
         parts.append(f"Checked {snapshot.updated.astimezone().strftime('%H:%M')}")
     if hidden:
         parts.append(f"{hidden} more in Odoo")
-    # Tileception draws footer buttons 72 pixels wide, so their titles stay at about ten characters.
-    actions = [{"title": "Refresh", "enabled": True, "action": tool_action("inbox_refresh")}]
+    actions = []
     if total:
         actions.append({"title": "Read all", "enabled": True, "action": tool_action("inbox_mark_all")})
     block["footer"] = {"text": " · ".join(parts), "good": not snapshot.error, "actions": actions}
@@ -336,7 +348,7 @@ def plural(count: int, word: str) -> str:
 
 
 def bar(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) -> dict:
-    """The chip: a bell whose badge counts what is aimed at you, opening the list of everything unread.
+    """The chip: an @ whose badge counts what is aimed at you, opening the list of everything unread.
 
     It shows while anything is unread, or when setup or a failed first check needs saying; otherwise
     the bar stays quiet.
@@ -358,7 +370,7 @@ def bar(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) -> dic
         )
     chip = {
         "label": "Odoo",
-        "icon": "glyph:bell",
+        "icon": "glyph:at",
         "icon_only": True,
         "tint": tint,
         "badge": snapshot.important,
@@ -417,8 +429,8 @@ class Watcher:
         try:
             config = self.config()
         except ValueError as error:
-            notice = {"title": "Odoo", "icon": "glyph:bell", "notice": {"text": str(error)}}
-            chip = {"label": "Odoo", "icon": "glyph:bell", "icon_only": True, "tint": "danger"}
+            notice = {"title": "Odoo", "icon": "glyph:at", "notice": {"text": str(error)}}
+            chip = {"label": "Odoo", "icon": "glyph:at", "icon_only": True, "tint": "danger"}
             return {"chips": [{**chip, "tooltip": {"title": "Odoo", "text": str(error)}, "popover": notice}]}
         return bar(snapshot, config, configuration_state(self.paths))
 
