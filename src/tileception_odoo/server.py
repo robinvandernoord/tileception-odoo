@@ -13,6 +13,7 @@ from datetime import datetime
 from . import __version__
 from .config import Config, Paths
 from .embeddings import Embedder
+from .inbox import RESOURCES, Watcher
 from .odoo import MODELS, OdooClient, relation_name
 from .progress import read_progress
 from .setup import configuration_state, setup_from_prompt, setup_prompt
@@ -33,12 +34,43 @@ class Server:
         self.serial = 0
         self.closed = False
         self.semantic_error = ""
+        self.inbox = Watcher(paths, self.resource_updated)
         self.worker = threading.Thread(target=self.semantic_worker, name="odoo-semantic", daemon=True)
         self.worker.start()
 
     def send(self, value: dict):
         with self.output:
             print(json.dumps(value, ensure_ascii=False), flush=True)
+
+    def resource_updated(self, uri: str):
+        self.send({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": uri}})
+
+    def inbox_enabled(self) -> bool:
+        try:
+            return Config.load(self.paths).inbox
+        except ValueError:
+            # A broken configuration still shows in the panel, which says what is wrong.
+            return True
+
+    def resource(self, method: str, params: dict) -> dict:
+        uri = params.get("uri")
+        if method == "resources/list":
+            return {
+                "resources": [
+                    {"uri": uri, "name": name, "mimeType": "application/json"}
+                    for uri, name in RESOURCES.items()
+                ]
+            }
+        if uri not in RESOURCES:
+            raise ValueError(f"Resource not found: {uri}")
+        if method == "resources/read":
+            text = json.dumps(self.inbox.read(uri), ensure_ascii=False)
+            return {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
+        # Every listed resource is sent on change, so subscriptions need no bookkeeping. Checking starts
+        # with the first one, after the handshake, so no notification comes before Tileception expects it.
+        if method == "resources/subscribe":
+            self.inbox.start()
+        return {}
 
     def cancel(self):
         with self.condition:
@@ -189,6 +221,22 @@ class Server:
             ]
         return tool(result)
 
+    def inbox_tool(self, name: str, arguments: dict) -> str:
+        if not isinstance(arguments, dict):
+            raise ValueError("Arguments must be an object")
+        if name == "inbox_refresh":
+            self.inbox.wake.set()
+            return "Checking Odoo"
+        if name == "inbox_mark_read":
+            return self.inbox.mark_read(arguments)
+        if name == "inbox_mark_chat_read":
+            return self.inbox.mark_chat_read(arguments)
+        if name == "inbox_mark_all":
+            return self.inbox.mark_all()
+        if name == "inbox_allow_mark_read":
+            return self.inbox.allow_mark_read()
+        raise ValueError("Unknown tool")
+
     def search(self, arguments: dict) -> tuple[dict, tuple | None]:
         self.cancel()
         query = arguments.get("query", "")
@@ -278,13 +326,18 @@ class Server:
     def dispatch(self, request: dict) -> tuple[dict, tuple | None]:
         method = request.get("method")
         if method == "initialize":
+            capabilities = {"tools": {}}
+            if self.inbox_enabled():
+                capabilities["resources"] = {"subscribe": True}
             return {
                 "protocolVersion": "2025-06-18",
-                "capabilities": {"tools": {}},
+                "capabilities": capabilities,
                 "serverInfo": {"name": "tileception-odoo", "version": __version__},
             }, None
         if method == "ping":
             return {}, None
+        if method in {"resources/list", "resources/read", "resources/subscribe", "resources/unsubscribe"}:
+            return self.resource(method, request.get("params", {})), None
         if method == "tools/list":
             return {
                 "tools": [
@@ -332,6 +385,38 @@ class Server:
                             },
                         ),
                         ("status", "Last synchronization time and errors", {"type": "object"}),
+                        ("inbox_refresh", "Check Odoo for unread messages and chats now", {"type": "object"}),
+                        (
+                            "inbox_mark_read",
+                            "Mark your Odoo inbox messages as read (needs inbox_mark_read = true)",
+                            {
+                                "type": "object",
+                                "properties": {"ids": {"type": "array", "items": {"type": "integer"}}},
+                                "required": ["ids"],
+                            },
+                        ),
+                        (
+                            "inbox_mark_chat_read",
+                            "Mark an Odoo chat as read up to a message (needs inbox_mark_read = true)",
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "member_id": {"type": "integer"},
+                                    "message_id": {"type": "integer"},
+                                },
+                                "required": ["member_id", "message_id"],
+                            },
+                        ),
+                        (
+                            "inbox_mark_all",
+                            "Mark the whole Odoo inbox and every unread chat as read",
+                            {"type": "object"},
+                        ),
+                        (
+                            "inbox_allow_mark_read",
+                            "Let the panel mark Odoo messages as read (sets inbox_mark_read = true)",
+                            {"type": "object"},
+                        ),
                     ]
                 ]
             }, None
@@ -352,6 +437,8 @@ class Server:
             return self.search(params.get("arguments", {}))
         if name == "status":
             return tool(self.status()), None
+        if name.startswith("inbox_"):
+            return tool({"text": self.inbox_tool(name, params.get("arguments") or {})}), None
         if name == "record_get":
             return self.record_get(params.get("arguments", {})), None
         if name == "setup":
@@ -425,6 +512,7 @@ class Server:
                             }
                         )
         finally:
+            self.inbox.close()
             with self.condition:
                 self.closed = True
                 self.condition.notify()

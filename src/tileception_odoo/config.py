@@ -15,6 +15,8 @@ DEFAULT_WEB_URL = "https://educationwarehouse.nl"
 # Pseudo-project ID for tasks without a project; Odoo record IDs start at 1.
 NO_PROJECT = 0
 PROJECT_LIST_KEYS = ("include_projects", "exclude_projects")
+# Inbox settings, which `configure` keeps as written.
+INBOX_KEYS = ("inbox", "inbox_mark_read", "inbox_interval")
 
 
 def validate_url(value: str, label: str, example: str) -> str:
@@ -82,6 +84,11 @@ class Config:
     debounce_ms: int = 180
     include_projects: frozenset[int] = frozenset()
     exclude_projects: frozenset[int] = frozenset()
+    # Unread Odoo notifications and chats in the panel and the bar.
+    inbox: bool = True
+    # Lets the panel mark them as read in Odoo; off, the plugin never writes to Odoo.
+    inbox_mark_read: bool = False
+    inbox_interval: int = 60
 
     @classmethod
     def load(cls, paths: Paths, use_environment: bool = True) -> Config:
@@ -107,6 +114,9 @@ class Config:
             debounce_ms=max(50, min(1000, int(values.get("debounce_ms", 180)))),
             include_projects=project_ids(values, "include_projects"),
             exclude_projects=project_ids(values, "exclude_projects"),
+            inbox=boolean(values, "inbox", True),
+            inbox_mark_read=boolean(values, "inbox_mark_read", False),
+            inbox_interval=max(30, min(900, int(values.get("inbox_interval", 60)))),
         )
 
     def project_filter(self) -> str:
@@ -139,6 +149,13 @@ def project_ids(values: dict, key: str) -> frozenset[int]:
             f"{key} must be a list of Odoo project IDs; use {NO_PROJECT} for tasks without a project"
         )
     return frozenset(value)
+
+
+def boolean(values: dict, key: str, default: bool) -> bool:
+    value = values.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be true or false")
+    return value
 
 
 def assignment_lines(lines: list[str], key: str) -> range | None:

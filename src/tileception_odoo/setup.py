@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .config import (
     DEFAULT_WEB_URL,
+    INBOX_KEYS,
     Config,
     Paths,
     base_web_url,
@@ -134,9 +135,11 @@ def save_settings(paths: Paths, config: Config, key: str | None):
             os.fchmod(handle.fileno(), 0o600)
             handle.write(key + "\n")
     filename = paths.config / "config.toml"
-    # Keep the project selection and a custom key location; neither is asked for here.
+    # Keep the project selection, inbox settings and a custom key location; none is asked for here.
     text = filename.read_text() if filename.exists() else ""
-    kept = preserved_assignments(text, keys=("include_projects", "exclude_projects", "api_key_file"))
+    kept = preserved_assignments(
+        text, keys=("include_projects", "exclude_projects", "api_key_file", *INBOX_KEYS)
+    )
     write_private(
         filename,
         f"web_url = {json.dumps(config.web_url)}\njson2_url = {json.dumps(config.json2_url)}\n"

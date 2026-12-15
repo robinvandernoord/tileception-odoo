@@ -2,11 +2,15 @@
 
 Local Odoo task and project search for Tileception. Type `odoo query` to search,
 or `odoo ` for sync status and **Sync Odoo now**. Enter opens a record in Odoo.
+Unread Odoo messages and chats show in the notification panel, with a count in
+the bar for what is aimed at you, without popping up as notifications.
 
 Requires Linux, Python 3.14+, systemd user services and Odoo 19+ with JSON-2.
 The API key needs read access to `project.task`, `project.project` and
-`project.tags`, plus `mail.message` for task comments in `record_get`. The
-plugin never writes to Odoo.
+`project.tags`, plus `mail.message` for task comments in `record_get` and the
+inbox, and `discuss.channel` and `discuss.channel.member` for unread chats. The
+plugin never writes to Odoo, unless you [let it mark messages as
+read](#inbox).
 
 ## Install
 
@@ -89,6 +93,37 @@ After the selection changes, the next sync fetches everything selected and
 removes the rest from the cache. Records that stay selected keep their
 embeddings.
 
+## Inbox
+
+The plugin checks Odoo every minute for unread messages: your Odoo inbox
+(messages on records you follow or are addressed in) and chats and channels
+with unread messages that you have not muted. It never shows them as
+notifications.
+
+- **The bar chip** counts what is aimed at you: messages that mention you by
+  name, plus one for each unread chat. Notices such as assignments and news on
+  followed records do not count. Without any, the chip is hidden. Clicking it
+  opens the panel at the Odoo block.
+- **The panel block** lists every unread chat and record, newest first, with
+  the latest message. A record with several messages takes one card. Mentions
+  and chats are highlighted. Clicking a title or **Open** opens it in Odoo.
+  **Refresh** checks at once.
+
+Marking as read is off until you allow it, with **Allow marking read** in the
+panel's footer or in `config.toml`. It then adds **Read** to each card and
+**Mark all read** to the footer. These are the only writes the plugin makes:
+they change your own read state, as Odoo's own buttons do, and nothing else.
+Odoo's web client follows along.
+
+```toml
+inbox = true            # false: no panel block or chip, and no checks
+inbox_interval = 60     # seconds between checks, 30 to 900
+inbox_mark_read = false # true: Read and Mark all read
+```
+
+Installing or updating writes the manifest's `[bar]` table, which shows the
+chip. An older manifest shows the panel block only.
+
 ## Search and privacy
 
 Search combines exact IDs/URLs, partial and fuzzy text matching, and
@@ -96,8 +131,9 @@ Search combines exact IDs/URLs, partial and fuzzy text matching, and
 semantic results append without moving the selected row. Older Tileception
 builds without progressive plugin results provide text search only.
 
-Text and embeddings stay local. Only sync and `record_get` with comments
-contact Odoo; model downloads happen during setup. Private directories use mode
+Text and embeddings stay local. Only sync, `record_get` with comments and the
+inbox contact Odoo; model downloads happen during setup. The inbox keeps
+unread messages in memory only. Private directories use mode
 0700 and files use 0600.
 
 ## Full record context

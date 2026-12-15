@@ -79,6 +79,11 @@ debounce_ms = 180
 # Odoo project IDs; 0 means tasks without a project. Edit with: tileception-odoo projects
 # include_projects = []  # empty: all projects
 # exclude_projects = []  # always wins over include_projects
+# Unread Odoo messages and chats in the panel and bar, checked every inbox_interval seconds.
+# inbox = true
+# inbox_interval = 60
+# Lets the panel mark them as read in Odoo; until then the plugin never writes to Odoo.
+# inbox_mark_read = false
 """
 
 
@@ -158,6 +163,8 @@ def install(paths: Paths, enable_timer: bool, non_interactive: bool = False):
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(
         f'command = {json.dumps(command)}\nargs = ["serve"]\n[launcher]\nprefixes = ["odoo"]\n'
+        # The inbox's chip in the bar; its panel block needs no table.
+        "[bar]\n"
     )
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
     if not interactive:

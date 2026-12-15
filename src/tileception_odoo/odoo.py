@@ -1,4 +1,7 @@
-"""Read-only JSON-2 transport adapted from the standalone Odoo skill client."""
+"""JSON-2 transport adapted from the standalone Odoo skill client.
+
+Everything is read-only except the few calls that mark your own notifications and chats as read.
+"""
 
 from __future__ import annotations
 
@@ -11,8 +14,17 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .config import NO_PROJECT, Config
 
 MODELS = ("project.project", "project.task")
-# Read-only models besides MODELS: tag names for the index, chatter messages for `record_get`.
-READ_MODELS = (*MODELS, "project.tags", "mail.message")
+# Read-only models besides MODELS: tag names for the index, chatter messages for `record_get` and the
+# inbox, and your own chat memberships for unread chats.
+READ_MODELS = (*MODELS, "project.tags", "mail.message", "discuss.channel", "discuss.channel.member")
+# The only writes: they change your own read state and nothing else, and only with inbox_mark_read.
+WRITES = {
+    ("mail.message", "set_message_done"),
+    ("mail.message", "mark_all_as_read"),
+    ("discuss.channel.member", "write"),
+}
+# What a membership write may change: where you have read up to, as Odoo's own "mark as read" does.
+MEMBER_FIELDS = {"seen_message_id", "new_message_separator"}
 # Chatter entries people wrote; tracking and system notifications are left out.
 MESSAGE_TYPES = ["comment", "email"]
 
@@ -55,6 +67,17 @@ class OdooClient:
     def call(self, model: str, method: str, body: dict[str, Any]) -> Any:
         if model not in READ_MODELS or method not in {"fields_get", "read", "search_read"}:
             raise ValueError("Only read-only project/task/tag/message operations are allowed")
+        return self.send(model, method, body)
+
+    def mark(self, model: str, method: str, body: dict[str, Any]) -> Any:
+        """One of the few writes, which mark your own messages or chats as read."""
+        if (model, method) not in WRITES:
+            raise ValueError("Only marking your own messages and chats as read is allowed")
+        if model == "discuss.channel.member" and not set(body.get("vals", {})) <= MEMBER_FIELDS:
+            raise ValueError("A chat may only be marked as read")
+        return self.send(model, method, body)
+
+    def send(self, model: str, method: str, body: dict[str, Any]) -> Any:
         headers = {"Content-Type": "application/json", "Authorization": f"bearer {self.key}"}
         if self.config.database:
             headers["X-Odoo-Database"] = self.config.database
@@ -77,8 +100,10 @@ class OdooClient:
             raise ValueError("Could not reach Odoo JSON-2; cached search is still available") from None
         except UnicodeError, json.JSONDecodeError:
             raise ValueError("Odoo returned invalid JSON") from None
-        if not isinstance(result, (list, dict)) or isinstance(result, dict) and "error" in result:
-            raise ValueError("Odoo returned an API error or invalid response")
+        if isinstance(result, dict) and "error" in result:
+            raise ValueError("Odoo returned an API error")
+        if not isinstance(result, (list, dict)) and (model, method) not in WRITES:
+            raise ValueError("Odoo returned an invalid response")
         return result
 
     def check(self):

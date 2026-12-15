@@ -1,0 +1,502 @@
+"""Unread Odoo notifications and chats, checked every minute and shown in the panel and the bar.
+
+Odoo's own badge counts inbox messages (needaction on records) plus one for every chat or channel with
+unread messages that you have not muted. The bar chip counts only what is aimed at you: mentions and
+unread chats. The panel lists everything unread, one card per record or chat.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+
+from .config import Config, Paths, replace_assignment, write_private
+from .odoo import OdooClient, relation_id, relation_name
+from .setup import configuration_state
+
+PANEL = "tileception://panel"
+BAR = "tileception://bar"
+RESOURCES = {PANEL: "Odoo inbox", BAR: "Odoo inbox count"}
+# Inbox messages fetched per check; more than this shows as a count in the footer.
+MESSAGE_LIMIT = 200
+# Cards in the panel, chats first; the footer says how many more there are.
+CARD_LIMIT = 12
+PREVIEW_LENGTH = 120
+# Marking as read answers inside Tileception's three-second tool deadline.
+WRITE_TIMEOUT = 2.5
+FETCH_TIMEOUT = 20
+# Chat messages that are not system notices, as Odoo counts unread chat messages.
+HIDDEN_CHAT_TYPES = ["notification", "user_notification"]
+
+
+@dataclass(frozen=True)
+class Message:
+    id: int
+    author: str
+    preview: str
+    date: str
+    model: str
+    res_id: int
+    record: str
+    # Written to you by name, not a notice such as an assignment or a followed record's news.
+    mention: bool
+
+
+@dataclass(frozen=True)
+class Chat:
+    member_id: int
+    channel_id: int
+    title: str
+    unread: int
+    last_id: int
+    author: str
+    preview: str
+    date: str
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    messages: tuple[Message, ...] = ()
+    chats: tuple[Chat, ...] = ()
+    # More inbox messages than MESSAGE_LIMIT were unread.
+    truncated: bool = False
+    updated: datetime | None = None
+    error: str = ""
+    loaded: bool = False
+
+    @property
+    def important(self) -> int:
+        return sum(message.mention for message in self.messages) + len(self.chats)
+
+
+@dataclass(frozen=True)
+class Record:
+    """Inbox messages on one record, newest first."""
+
+    model: str
+    res_id: int
+    title: str
+    messages: list[Message] = field(default_factory=list)
+
+
+def odoo_time(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value).replace(tzinfo=UTC)
+    except TypeError, ValueError:
+        return None
+
+
+def when(value: str, now: datetime | None = None) -> str:
+    """Local time today, otherwise day-month and time."""
+    moment = odoo_time(value)
+    if not moment:
+        return ""
+    local = moment.astimezone()
+    today = (now or datetime.now(UTC)).astimezone().date()
+    return local.strftime("%H:%M") if local.date() == today else local.strftime("%d-%m %H:%M")
+
+
+def shorten(text: str, length: int = PREVIEW_LENGTH) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= length else text[: length - 1].rstrip() + "…"
+
+
+def muted(member: dict, now: datetime) -> bool:
+    until = odoo_time(member.get("mute_until_dt") or "")
+    return until is not None and until > now
+
+
+def chat_title(name: str, channel_type: str, own_name: str) -> str:
+    """A direct chat is named after the others in it; a channel gets its # back."""
+    if channel_type == "chat":
+        others = [part for part in name.split(", ") if part != own_name]
+        return ", ".join(others) or name
+    if channel_type == "channel":
+        return f"#{name}"
+    return name
+
+
+def search(client: OdooClient, model: str, body: dict) -> list[dict]:
+    rows = client.call(model, "search_read", body)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError(f"Invalid {model} list from Odoo")
+    return rows
+
+
+def fetch(client: OdooClient, now: datetime) -> Snapshot:
+    members = search(
+        client,
+        "discuss.channel.member",
+        {
+            "domain": [["is_self", "in", [True]]],
+            "fields": ["channel_id", "partner_id", "message_unread_counter", "mute_until_dt"],
+            "limit": 2000,
+        },
+    )
+    partner = next((relation_id(member.get("partner_id")) for member in members), None)
+    own_name = next((relation_name(member.get("partner_id")) for member in members), "")
+    rows = search(
+        client,
+        "mail.message",
+        {
+            # Messages in chats and channels count once per chat, below, as Odoo counts them.
+            "domain": [["needaction", "in", [True]], ["model", "!=", "discuss.channel"]],
+            "fields": [
+                "author_id",
+                "preview",
+                "date",
+                "model",
+                "res_id",
+                "record_name",
+                "message_type",
+                "partner_ids",
+            ],
+            "order": "id desc",
+            "limit": MESSAGE_LIMIT + 1,
+        },
+    )
+    messages = tuple(
+        Message(
+            id=row["id"],
+            author=relation_name(row.get("author_id")),
+            preview=shorten(row.get("preview")),
+            date=str(row.get("date") or ""),
+            model=str(row.get("model") or ""),
+            res_id=row.get("res_id") or 0,
+            record=str(row.get("record_name") or ""),
+            mention=row.get("message_type") == "comment" and partner in (row.get("partner_ids") or []),
+        )
+        for row in rows[:MESSAGE_LIMIT]
+        if isinstance(row.get("id"), int)
+    )
+    unread = [
+        member
+        for member in members
+        if member.get("message_unread_counter")
+        and not muted(member, now)
+        and relation_id(member["channel_id"])
+    ]
+    types = {}
+    if unread:
+        channels = client.call(
+            "discuss.channel",
+            "read",
+            {"ids": [relation_id(member["channel_id"]) for member in unread], "fields": ["channel_type"]},
+        )
+        types = {row["id"]: row.get("channel_type") for row in channels if isinstance(row, dict)}
+    chats = []
+    for member in unread:
+        channel = relation_id(member["channel_id"])
+        last = search(
+            client,
+            "mail.message",
+            {
+                "domain": [
+                    ["model", "=", "discuss.channel"],
+                    ["res_id", "=", channel],
+                    ["message_type", "not in", HIDDEN_CHAT_TYPES],
+                ],
+                "fields": ["author_id", "preview", "date"],
+                "order": "id desc",
+                "limit": 1,
+            },
+        )
+        if not last:
+            continue
+        chats.append(
+            Chat(
+                member_id=member["id"],
+                channel_id=channel,
+                title=chat_title(relation_name(member["channel_id"]), types.get(channel, ""), own_name),
+                unread=member["message_unread_counter"],
+                last_id=last[0]["id"],
+                author=relation_name(last[0].get("author_id")),
+                preview=shorten(last[0].get("preview")),
+                date=str(last[0].get("date") or ""),
+            )
+        )
+    chats.sort(key=lambda chat: chat.last_id, reverse=True)
+    return Snapshot(
+        messages=messages,
+        chats=tuple(chats),
+        truncated=len(rows) > MESSAGE_LIMIT,
+        updated=now,
+        loaded=True,
+    )
+
+
+def records(messages: tuple[Message, ...]) -> list[Record]:
+    """Messages grouped per record, the most recently active record first."""
+    grouped: dict[tuple[str, int], Record] = {}
+    for message in messages:
+        key = (message.model, message.res_id)
+        if key not in grouped:
+            grouped[key] = Record(message.model, message.res_id, message.record or "Untitled")
+        grouped[key].messages.append(message)
+    return list(grouped.values())
+
+
+def tool_action(name: str, arguments: dict | None = None) -> dict:
+    return {"type": "tool", "name": name, "arguments": arguments or {}}
+
+
+def chat_card(chat: Chat, config: Config) -> dict:
+    count = f"{chat.unread} new · " if chat.unread > 1 else ""
+    # A direct chat is already named after its author.
+    author = f"{chat.author}: " if chat.author and chat.author != chat.title else ""
+    url = f"{config.web_url}/odoo/discuss?active_id=discuss.channel_{chat.channel_id}"
+    return card(
+        f"chat/{chat.channel_id}",
+        chat.title,
+        f"{count}{author}{chat.preview} · {when(chat.date)}",
+        url,
+        tool_action("inbox_mark_chat_read", {"member_id": chat.member_id, "message_id": chat.last_id}),
+        config,
+        important=True,
+    )
+
+
+def record_card(record: Record, config: Config) -> dict:
+    newest = record.messages[0]
+    count = f"{len(record.messages)} new · " if len(record.messages) > 1 else ""
+    author = f"{newest.author}: " if newest.author else ""
+    url = f"{config.web_url}/web#id={record.res_id}&model={record.model}&view_type=form"
+    return card(
+        f"record/{record.model}/{record.res_id}",
+        record.title,
+        f"{count}{author}{newest.preview} · {when(newest.date)}",
+        url,
+        tool_action("inbox_mark_read", {"ids": [message.id for message in record.messages]}),
+        config,
+        important=any(message.mention for message in record.messages),
+    )
+
+
+def card(key: str, title: str, detail: str, url: str, read: dict, config: Config, important: bool) -> dict:
+    open_action = {"type": "open", "target": url}
+    buttons = [{"title": "Open", "enabled": True, "action": open_action}]
+    if config.inbox_mark_read:
+        buttons.append(
+            {"title": "Read", "icon": "glyph:check", "primary": True, "enabled": True, "action": read}
+        )
+    return {
+        "type": "card",
+        "id": key,
+        "title": shorten(title, 80),
+        "detail": detail,
+        "icon": "glyph:bell" if important else "glyph:globe",
+        "tint": "accent" if important else "muted",
+        "enabled": True,
+        "title_action": open_action,
+        "buttons": buttons,
+    }
+
+
+def panel(snapshot: Snapshot, config: Config, configured: tuple[bool, str]) -> dict:
+    block = {"title": "Odoo", "icon": "glyph:bell", "summary": "", "active": snapshot.important}
+    ready, detail = configured
+    if not ready:
+        return {**block, "notice": {"text": f"{detail}: type odoo in the launcher to set it up"}}
+    if not snapshot.loaded:
+        text = f"Could not check Odoo: {snapshot.error}" if snapshot.error else "Checking Odoo…"
+        return {**block, "notice": {"text": text, "action": tool_action("inbox_refresh")}}
+    grouped = records(snapshot.messages)
+    total = len(snapshot.chats) + len(snapshot.messages)
+    block["summary"] = f"{total}{'+' if snapshot.truncated else ''} unread" if total else "nothing unread"
+    chats = [chat_card(chat, config) for chat in snapshot.chats[:CARD_LIMIT]]
+    inbox = [record_card(record, config) for record in grouped[: max(0, CARD_LIMIT - len(chats))]]
+    items = []
+    if chats:
+        items.append({"type": "group", "title": "Chats", "detail": str(len(snapshot.chats)), "items": chats})
+    if inbox:
+        count = f"{len(snapshot.messages)}{'+' if snapshot.truncated else ''}"
+        items.append({"type": "group", "title": "Inbox", "detail": count, "items": inbox})
+    if items:
+        block["views"] = [{"title": "Unread", "items": items}]
+    else:
+        block["notice"] = {"text": "Nothing unread in Odoo"}
+    hidden = len(snapshot.chats) + len(grouped) - len(chats) - len(inbox)
+    parts = []
+    if snapshot.error:
+        parts.append(f"Could not check Odoo: {snapshot.error}")
+    elif snapshot.updated:
+        parts.append(f"Checked {snapshot.updated.astimezone().strftime('%H:%M')}")
+    if hidden:
+        parts.append(f"{hidden} more in Odoo")
+    actions = [{"title": "Refresh", "enabled": True, "action": tool_action("inbox_refresh")}]
+    if total and config.inbox_mark_read:
+        actions.append({"title": "Mark all read", "enabled": True, "action": tool_action("inbox_mark_all")})
+    elif total:
+        actions.append(
+            {"title": "Allow marking read", "enabled": True, "action": tool_action("inbox_allow_mark_read")}
+        )
+    block["footer"] = {"text": " · ".join(parts), "good": not snapshot.error, "actions": actions}
+    return block
+
+
+def bar(snapshot: Snapshot) -> dict:
+    """One chip with what is aimed at you; without an action, it opens the panel at this block."""
+    if not snapshot.important:
+        return {"chips": []}
+    return {"chips": [{"label": str(snapshot.important), "icon": "glyph:bell", "tint": "accent"}]}
+
+
+def ids_argument(value) -> list[int]:
+    if (
+        not isinstance(value, list)
+        or not 0 < len(value) <= MESSAGE_LIMIT
+        or not all(isinstance(item, int) and not isinstance(item, bool) and item > 0 for item in value)
+    ):
+        raise ValueError(f"ids must be a list of 1 to {MESSAGE_LIMIT} message IDs")
+    return value
+
+
+def id_argument(arguments: dict, name: str) -> int:
+    value = arguments.get(name)
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+class Watcher:
+    """Checks Odoo in the background, so reading a resource never waits for the network."""
+
+    def __init__(self, paths: Paths, notify: Callable[[str], None]):
+        self.paths = paths
+        self.notify = notify
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.snapshot = Snapshot()
+        self.shown: dict[str, str] = {}
+        self.closed = False
+        self.thread = threading.Thread(target=self.run, name="odoo-inbox", daemon=True)
+
+    def start(self):
+        with self.lock:
+            if self.thread.ident is not None or self.closed:
+                return
+            self.thread.start()
+
+    def close(self):
+        self.closed = True
+        self.wake.set()
+
+    def config(self) -> Config:
+        return Config.load(self.paths)
+
+    def read(self, uri: str) -> dict:
+        with self.lock:
+            snapshot = self.snapshot
+        if uri == BAR:
+            return bar(snapshot)
+        try:
+            config = self.config()
+        except ValueError as error:
+            return {"title": "Odoo", "icon": "glyph:bell", "notice": {"text": str(error)}}
+        return panel(snapshot, config, configuration_state(self.paths))
+
+    def publish(self):
+        """Tells Tileception about each resource that now reads differently."""
+        for uri in RESOURCES:
+            text = json.dumps(self.read(uri), sort_keys=True)
+            if self.shown.get(uri) != text:
+                self.shown[uri] = text
+                self.notify(uri)
+
+    def run(self):
+        while not self.closed:
+            self.refresh()
+            try:
+                interval = self.config().inbox_interval
+            except ValueError:
+                interval = 60
+            self.wake.wait(interval)
+            self.wake.clear()
+
+    def refresh(self):
+        now = datetime.now(UTC)
+        if configuration_state(self.paths)[0]:
+            try:
+                snapshot = fetch(OdooClient(self.config(), timeout=FETCH_TIMEOUT), now)
+            except (ValueError, OSError, KeyError, TypeError) as error:
+                message = str(error) if isinstance(error, (ValueError, OSError)) else type(error).__name__
+                with self.lock:
+                    snapshot = replace(self.snapshot, error=message)
+            with self.lock:
+                self.snapshot = snapshot
+        try:
+            self.publish()
+        except BrokenPipeError:
+            self.closed = True
+
+    def writer(self) -> OdooClient:
+        config = self.config()
+        if not config.inbox_mark_read:
+            raise ValueError("Marking as read is off; set inbox_mark_read = true in config.toml")
+        return OdooClient(config, timeout=WRITE_TIMEOUT)
+
+    def forget(self, messages: set[int] = frozenset(), chats: set[int] = frozenset(), everything=False):
+        """Shows what was just marked as read as gone, before the next check confirms it."""
+        with self.lock:
+            snapshot = self.snapshot
+            self.snapshot = replace(
+                snapshot,
+                messages=() if everything else tuple(m for m in snapshot.messages if m.id not in messages),
+                chats=() if everything else tuple(c for c in snapshot.chats if c.member_id not in chats),
+                truncated=False if everything else snapshot.truncated,
+            )
+        self.publish()
+        self.wake.set()
+
+    def mark_read(self, arguments: dict) -> str:
+        ids = ids_argument(arguments.get("ids"))
+        self.writer().mark("mail.message", "set_message_done", {"ids": ids})
+        self.forget(messages=set(ids))
+        return "Marked as read in Odoo"
+
+    def mark_chat_read(self, arguments: dict) -> str:
+        member = id_argument(arguments, "member_id")
+        message = id_argument(arguments, "message_id")
+        self.mark_chat(self.writer(), member, message)
+        self.forget(chats={member})
+        return "Chat marked as read in Odoo"
+
+    @staticmethod
+    def mark_chat(client: OdooClient, member: int, message: int):
+        # What Odoo's own "mark as read" sets: the last message seen, and the unread line after it.
+        client.mark(
+            "discuss.channel.member",
+            "write",
+            {"ids": [member], "vals": {"seen_message_id": message, "new_message_separator": message + 1}},
+        )
+
+    def mark_all(self) -> str:
+        """Marks the inbox and every unread chat shown; runs in the background, past the tool deadline."""
+        client = self.writer()
+        with self.lock:
+            chats = self.snapshot.chats
+
+        def work():
+            try:
+                client.mark("mail.message", "mark_all_as_read", {})
+                for chat in chats:
+                    self.mark_chat(client, chat.member_id, chat.last_id)
+            except ValueError as error:
+                with self.lock:
+                    self.snapshot = replace(self.snapshot, error=str(error))
+                self.publish()
+                return
+            self.forget(everything=True)
+
+        threading.Thread(target=work, name="odoo-mark-all", daemon=True).start()
+        return "Marking everything as read in Odoo"
+
+    def allow_mark_read(self) -> str:
+        filename = self.paths.config / "config.toml"
+        text = filename.read_text() if filename.exists() else ""
+        write_private(filename, replace_assignment(text, "inbox_mark_read", ["inbox_mark_read = true"]))
+        self.publish()
+        return "Odoo messages can now be marked as read from the panel"
